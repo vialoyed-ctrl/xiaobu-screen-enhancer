@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="xposed_scope">
-        <item>system</item>
         <item>com.coloros.translate</item>
         <item>com.coloros.colordirectservice</item>
+        <item>android</item>
+        <item>system</item>
     </string-array>
 </resources>
