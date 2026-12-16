@@ -109,7 +109,7 @@ final class ScreenshotActions {
                             if (view == null || !binding.isCurrent()) return ui.unit;
                             if (selectedEngine < 0 && choice < 2) {
                                 MAIN.postDelayed(() -> {
-                                    try { if (!binding.closed) showMenu(view, anchor, binding, ui, choice); }
+                                    try { if (!binding.closed && binding.isCurrent() && view.isAttachedToWindow()) showMenu(view, anchor, binding, ui, choice); }
                                     catch (Throwable error) { ScreenshotButtons.log("search mode menu failed", error); }
                                 }, 120);
                                 return ui.unit;

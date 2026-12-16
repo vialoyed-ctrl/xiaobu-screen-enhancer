@@ -16,7 +16,11 @@ import de.robv.android.xposed.XposedBridge;
 /** Completes native image results using visible view bounds and the same capture. */
 final class VisibleImageHook {
     static void install(ClassLoader loader) {
-        if (ModernVisibleImages.install(loader)) return;
+        install(loader, HostLayout.isModern(loader));
+    }
+
+    static void install(ClassLoader loader, boolean modern) {
+        if (modern && ModernVisibleImages.install(loader)) return;
         try (HookTransaction hooks = new HookTransaction()) {
             Class<?> parser = Class.forName("com.oplus.infocollection.collection.core.CollectionParse", false, loader);
             Class<?> info = Class.forName("yi.n", false, loader);

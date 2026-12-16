@@ -6,6 +6,8 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import de.robv.android.xposed.XC_MethodHook;
@@ -21,6 +23,8 @@ public final class GestureSystemHook {
 
     public static void install(final ClassLoader loader) {
         if (!installed.compareAndSet(false, true)) return;
+        ArrayList<XC_MethodHook.Unhook> registered = new ArrayList<>();
+        boolean committed = false;
         try {
             final Class<?> wm = Class.forName("com.android.server.wm.WindowManagerService", false, loader);
             final Class<?> accessibility = Class.forName(
@@ -29,7 +33,7 @@ public final class GestureSystemHook {
             final Field context = field(wm, "mContext");
             // Resolve the known event signature before registering any callback.
             accessibility.getDeclaredMethod("sendAccessibilityEvent", AccessibilityEvent.class, int.class);
-            requireHooks(XposedBridge.hookAllMethods(accessibility, "sendAccessibilityEvent", new XC_MethodHook() {
+            addHooks(registered, XposedBridge.hookAllMethods(accessibility, "sendAccessibilityEvent", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) {
                     try {
                         LongPressBackend current = backend;
@@ -41,7 +45,7 @@ public final class GestureSystemHook {
                     } catch (Throwable error) { callbackFailure(error); }
                 }
             }), "accessibility events");
-            requireHooks(XposedBridge.hookAllMethods(drag, "performDrag", new XC_MethodHook() {
+            addHooks(registered, XposedBridge.hookAllMethods(drag, "performDrag", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) {
                     // A drag attempt already belongs to the app. Be conservative even if
                     // WMS subsequently rejects the drag, and leave the original call alone.
@@ -51,7 +55,7 @@ public final class GestureSystemHook {
                     } catch (Throwable error) { callbackFailure(error); }
                 }
             }), "system drag");
-            requireHooks(XposedBridge.hookAllMethods(wm, "updateFocusedWindowLocked", new XC_MethodHook() {
+            addHooks(registered, XposedBridge.hookAllMethods(wm, "updateFocusedWindowLocked", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam hook) {
                     try {
                         LongPressBackend current = backend;
@@ -59,7 +63,7 @@ public final class GestureSystemHook {
                     } catch (Throwable error) { callbackFailure(error); }
                 }
             }), "window focus");
-            requireHooks(XposedBridge.hookAllMethods(wm, "addWindow", new XC_MethodHook() {
+            addHooks(registered, XposedBridge.hookAllMethods(wm, "addWindow", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam hook) {
                     try {
                         LongPressBackend current = backend;
@@ -74,7 +78,7 @@ public final class GestureSystemHook {
                     } catch (Throwable error) { callbackFailure(error); }
                 }
             }), "app popups");
-            requireHooks(XposedBridge.hookAllMethods(wm, "systemReady", new XC_MethodHook() {
+            addHooks(registered, XposedBridge.hookAllMethods(wm, "systemReady", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam hook) {
                     try {
                         synchronized (GestureSystemHook.class) {
@@ -82,21 +86,29 @@ public final class GestureSystemHook {
                             Context app = (Context) context.get(hook.thisObject);
                             if (app == null) throw new IllegalStateException("Missing WMS context");
                             LongPressBackend next = new LongPressBackend(app, hook.thisObject, loader);
-                            backend = next;
                             next.start();
+                            backend = next;
                         }
                     } catch (Throwable error) { log("backend unavailable; native input retained: " + error); }
                 }
             }), "system ready");
+            committed = true;
             log("system callbacks installed; gesture remains off until enabled in module settings");
         } catch (Throwable error) {
             // Partial hooks only observe events. Without a backend they cannot change input.
             log("system gesture unavailable; native input retained: " + error);
+        } finally {
+            if (!committed) {
+                for (int i = registered.size() - 1; i >= 0; i--) {
+                    try { registered.get(i).unhook(); } catch (Throwable ignored) { }
+                }
+            }
         }
     }
 
-    private static void requireHooks(Set<?> hooks, String name) {
+    private static void addHooks(Collection<XC_MethodHook.Unhook> target, Set<XC_MethodHook.Unhook> hooks, String name) {
         if (hooks == null || hooks.isEmpty()) throw new IllegalStateException("No hook matched " + name);
+        target.addAll(hooks);
     }
 
     static Field field(Class<?> type, String name) throws NoSuchFieldException {

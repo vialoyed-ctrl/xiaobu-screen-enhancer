@@ -43,6 +43,9 @@ final class LongPressBackend {
     private static final Uri SETTINGS = Uri.parse("content://dev.codex.xiaobu.launcherhook.settings");
     private static final long NATIVE_OPERATION_GRACE_MS = 100L;
     private static final long CONFIG_CHECK_BUDGET_MS = 250L;
+    private static final long NAVIGATION_COOLDOWN_MS = 350L;
+    private static final long SHIELD_REFRESH_MS = 1500L;
+    private static final int MAX_CONSECUTIVE_FAILURES = 5;
     private static final int DISPLAY = Display.DEFAULT_DISPLAY;
 
     private final Context systemContext;
@@ -57,8 +60,20 @@ final class LongPressBackend {
                 return thread;
             }, new ThreadPoolExecutor.DiscardOldestPolicy());
     private final AtomicLong configurationGeneration = new AtomicLong();
-    private Handler handler;
+    private final XiaobuKeepAlive keepAlive;
+    private volatile Handler handler;
     private final PressGate<Candidate> presses = new PressGate<Candidate>();
+
+    // Cached reflection and system services (resolved lazily once).
+    private volatile PowerManager cachedPower;
+    private volatile KeyguardManager cachedKeyguard;
+    private volatile UserManager cachedUsers;
+    private volatile Vibrator cachedVibrator;
+    private volatile Method cachedGetCurrentUser;
+    private volatile Constructor<?> cachedUserHandleCtor;
+    private volatile Method cachedCreateContextAsUser;
+    private volatile long cachedNativeTimeout = -1L;
+
     // All fields below are owned by the receiver looper.
     private Snapshot snapshot;
     private GestureInputReceiver receiver;
@@ -66,18 +81,22 @@ final class LongPressBackend {
     private Method pilfer;
     private Method disposeMonitor;
     private boolean monitorFailed;
+    private int consecutiveMonitorFailures;
     private boolean reloadPosted;
     private long lastReportedTimeout = -1;
     private String lastConfigError;
     private NavigationTap navigation;
     private long lastNavigationLaunch;
     private NavigationTapShield navigationShield;
-    private boolean shieldFailed;
+    private int consecutiveShieldFailures;
     private final Runnable refreshShield = new Runnable() {
         @Override public void run() {
             updateNavigationShield();
-            if (receiver != null && snapshot != null && snapshot.navigationTap && !shieldFailed)
-                handler.postDelayed(this, 500L);
+            Handler target = handler;
+            if (target != null && receiver != null && snapshot != null && snapshot.navigationTap
+                    && consecutiveShieldFailures < MAX_CONSECUTIVE_FAILURES) {
+                target.postDelayed(this, SHIELD_REFRESH_MS);
+            }
         }
     };
 
@@ -89,30 +108,36 @@ final class LongPressBackend {
     }
 
     private void updateNavigationShield() {
+        if (consecutiveShieldFailures >= MAX_CONSECUTIVE_FAILURES) return;
         try {
             Rect region = null;
             Snapshot settings = snapshot;
-            if (!shieldFailed && receiver != null && settings != null && settings.navigationTap
+            if (receiver != null && settings != null && settings.navigationTap
                     && deviceAvailable(settings.context)) {
                 Focus focus = focusReader.read();
                 if (focus != null && !excluded(settings, focus.packageName)) {
                     android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
                     WindowManager windows = (WindowManager) settings.context.getSystemService(Context.WINDOW_SERVICE);
-                    windows.getDefaultDisplay().getRealMetrics(metrics);
-                    int half = Math.min(metrics.widthPixels / 2, Math.round(72 * metrics.density));
-                    int height = Math.round(18 * metrics.density);
-                    int center = metrics.widthPixels / 2;
-                    // Keep the small bottom-center target available in immersive video too.
-                    region = new Rect(center - half, Math.max(0, metrics.heightPixels - height),
-                            center + half, metrics.heightPixels);
+                    if (windows != null) {
+                        windows.getDefaultDisplay().getRealMetrics(metrics);
+                        int half = Math.min(metrics.widthPixels / 2, Math.round(72 * metrics.density));
+                        int height = Math.round(18 * metrics.density);
+                        int center = metrics.widthPixels / 2;
+                        // Keep the small bottom-center target available in immersive video too.
+                        region = new Rect(center - half, Math.max(0, metrics.heightPixels - height),
+                                center + half, metrics.heightPixels);
+                    }
                 }
             }
             if (navigationShield == null && region != null) navigationShield = new NavigationTapShield(systemContext);
             if (navigationShield != null) navigationShield.update(region);
+            consecutiveShieldFailures = 0;
         } catch (Throwable error) {
-            shieldFailed = true;
+            consecutiveShieldFailures++;
             if (navigationShield != null) navigationShield.remove();
-            GestureSystemHook.log("navigation tap disabled to prevent app click-through: " + error);
+            if (consecutiveShieldFailures >= MAX_CONSECUTIVE_FAILURES) {
+                GestureSystemHook.log("navigation tap disabled after repeated errors: " + error);
+            }
         }
     }
 
@@ -127,12 +152,15 @@ final class LongPressBackend {
             // already registered for the default display only.
         }
         this.eventDisplayId = displayId;
+        this.keepAlive = new XiaobuKeepAlive(context);
     }
 
     void start() {
         inputThread.start();
-        handler = new Handler(inputThread.getLooper());
-        handler.post(() -> {
+        keepAlive.start();
+        Handler created = new Handler(inputThread.getLooper());
+        handler = created;
+        created.post(() -> {
             try {
                 IntentFilter filter = new IntentFilter();
                 filter.addAction(CONFIG_CHANGED);
@@ -144,6 +172,7 @@ final class LongPressBackend {
                 filter.addAction("android.intent.action.USER_SWITCHED");
                 systemContext.registerReceiver(new BroadcastReceiver() {
                     @Override public void onReceive(Context context, Intent intent) {
+                        if (intent == null) return;
                         try {
                             String action = intent.getAction();
                             cancelPending("configuration or device state changed");
@@ -152,11 +181,43 @@ final class LongPressBackend {
                                 snapshot = null;
                                 configurationGeneration.incrementAndGet();
                                 stopMonitor();
+                                if ("android.intent.action.USER_SWITCHED".equals(action)) {
+                                    keepAlive.onUserSwitched();
+                                }
+                            }
+                            if (Intent.ACTION_SCREEN_ON.equals(action)
+                                    || Intent.ACTION_USER_PRESENT.equals(action)
+                                    || Intent.ACTION_CONFIGURATION_CHANGED.equals(action)
+                                    || CONFIG_CHANGED.equals(action)) {
+                                consecutiveShieldFailures = 0;
+                            }
+                            if (Intent.ACTION_USER_PRESENT.equals(action)
+                                    || CONFIG_CHANGED.equals(action)
+                                    || "android.intent.action.USER_SWITCHED".equals(action)) {
+                                if (consecutiveMonitorFailures < MAX_CONSECUTIVE_FAILURES) {
+                                    monitorFailed = false;
+                                }
+                            }
+                            if (Intent.ACTION_USER_PRESENT.equals(action)
+                                    || Intent.ACTION_USER_UNLOCKED.equals(action)
+                                    || CONFIG_CHANGED.equals(action)) {
+                                Snapshot current = snapshot;
+                                keepAlive.resetFailures(current == null ? null : current.context);
                             }
                             if (!Intent.ACTION_SCREEN_OFF.equals(action)) scheduleReload();
                         } catch (Throwable error) { GestureSystemHook.callbackFailure(error); }
                     }
-                }, filter, null, handler, 2 /* Context.RECEIVER_EXPORTED */);
+                }, filter, null, created, 2 /* Context.RECEIVER_EXPORTED */);
+                IntentFilter packageFilter = new IntentFilter(Intent.ACTION_PACKAGE_REPLACED);
+                packageFilter.addDataScheme("package");
+                systemContext.registerReceiver(new BroadcastReceiver() {
+                    @Override public void onReceive(Context context, Intent intent) {
+                        if (intent == null || intent.getData() == null) return;
+                        if (!XIAOBU.equals(intent.getData().getSchemeSpecificPart())) return;
+                        Snapshot current = snapshot;
+                        keepAlive.resetFailures(current == null ? null : current.context);
+                    }
+                }, packageFilter, null, created, 2 /* Context.RECEIVER_EXPORTED */);
                 requestReload();
             } catch (Throwable error) {
                 stopMonitor();
@@ -168,9 +229,10 @@ final class LongPressBackend {
     private void scheduleReload() {
         // Any app can send the notification; only the protected provider supplies data.
         // Coalesce notifications and never inspect their extras.
-        if (reloadPosted) return;
+        Handler target = handler;
+        if (target == null || reloadPosted) return;
         reloadPosted = true;
-        handler.postDelayed(() -> {
+        target.postDelayed(() -> {
             reloadPosted = false;
             requestReload();
         }, 150L);
@@ -182,12 +244,18 @@ final class LongPressBackend {
         queries.execute(() -> {
             markBackendLoaded();
             Snapshot result = readSnapshot();
-            handler.post(() -> {
+            Handler target = handler;
+            if (target == null) return;
+            target.post(() -> {
                 try {
                     if (configurationGeneration.get() != generation) return;
                     snapshot = result;
                     if (result != null) GestureSystemHook.log("configuration longPress=" + result.longPress
                             + " navigationTap=" + result.navigationTap);
+                    if (result != null) {
+                        keepAlive.setDesired(result.allowed, result.userId,
+                                result.allowed ? result.context : null);
+                    }
                     if (result == null || !result.allowed || !deviceAvailable(result.context)) {
                         monitorFailed = false;
                         stopMonitor();
@@ -204,6 +272,8 @@ final class LongPressBackend {
     }
 
     private Snapshot readSnapshot() {
+        UserManager users = userManager(systemContext);
+        if (users != null && !users.isUserUnlocked()) return null;
         long identity = Binder.clearCallingIdentity();
         try {
             int user = currentUserId();
@@ -242,6 +312,7 @@ final class LongPressBackend {
     }
 
     private void startMonitor() {
+        if (handler == null) return;
         Object created = null;
         long identity = Binder.clearCallingIdentity();
         try {
@@ -261,10 +332,12 @@ final class LongPressBackend {
             pilfer = nextPilfer;
             disposeMonitor = nextDispose;
             receiver = nextReceiver;
+            consecutiveMonitorFailures = 0;
             presses.release();
             GestureSystemHook.log("single-finger monitor enabled");
         } catch (Throwable error) {
             if (created != null) dispose(created);
+            consecutiveMonitorFailures++;
             monitorFailed = true;
             GestureSystemHook.log("input monitor unsupported; native input retained: " + error);
         } finally {
@@ -273,7 +346,8 @@ final class LongPressBackend {
     }
 
     private void stopMonitor() {
-        handler.removeCallbacks(refreshShield);
+        Handler target = handler;
+        if (target != null) target.removeCallbacks(refreshShield);
         if (navigationShield != null) navigationShield.remove();
         navigation = null;
         Candidate current = presses.current();
@@ -299,7 +373,7 @@ final class LongPressBackend {
     }
 
     void onMotionEvent(MotionEvent event) {
-        if (receiver == null || !fromMonitoredDisplay(event)) return;
+        if (receiver == null || handler == null || !fromMonitoredDisplay(event)) return;
         navigationEvent(event);
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -362,7 +436,7 @@ final class LongPressBackend {
             if (settings == null || !settings.navigationTap || !deviceAvailable(settings.context)
                     || !event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
                     || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER
-                    || event.getEventTime() - lastNavigationLaunch < 1200) return;
+                    || event.getEventTime() - lastNavigationLaunch < NAVIGATION_COOLDOWN_MS) return;
             Focus focus = focusReader.read();
             if (focus == null || excluded(settings, focus.packageName)) return;
             // A monitor cannot consume a tap after UP. Only recognize sequences
@@ -372,7 +446,7 @@ final class LongPressBackend {
                     settings.userId, configurationGeneration.get(), ViewConfiguration.get(settings.context).getScaledTouchSlop());
             return;
         }
-        NavigationTap value = navigation;
+        final NavigationTap value = navigation;
         if (value == null) return;
         float dx = event.getX() - value.x, dy = event.getY() - value.y;
         if (dx * dx + dy * dy > value.slop * value.slop || event.getEventTime() - value.time > 250) {
@@ -384,29 +458,32 @@ final class LongPressBackend {
         }
         if (action != MotionEvent.ACTION_UP) return;
         navigation = null;
-        // Configuration is kept current by the authenticated provider + change broadcasts.
-        // Do not enqueue a provider/package-manager round trip on every tap: a busy
-        // settings queue used to silently discard otherwise valid navigation taps.
-        handler.post(() -> {
+        final long upTime = event.getEventTime();
+        Handler target = handler;
+        if (target == null) return;
+        target.postAtFrontOfQueue(() -> {
             Snapshot fresh = snapshot;
+            try {
+                if (fresh == null || !fresh.navigationTap || fresh.userId != value.userId
+                        || value.configuration != configurationGeneration.get()
+                        || SystemClock.uptimeMillis() - value.time > 750
+                        || SystemClock.uptimeMillis() - lastNavigationLaunch < NAVIGATION_COOLDOWN_MS
+                        || !deviceAvailable(fresh.context)) return;
+                Focus focus = focusReader.read();
+                if (focus == null || focus.window != value.focus.window
+                        || excluded(fresh, focus.packageName)) return;
+                long identity = Binder.clearCallingIdentity();
                 try {
-                    if (fresh == null || !fresh.navigationTap || fresh.userId != value.userId
-                            || value.configuration != configurationGeneration.get()
-                            || SystemClock.uptimeMillis() - value.time > 750
-                            || SystemClock.uptimeMillis() - lastNavigationLaunch < 1200
-                            || !deviceAvailable(fresh.context)) return;
-                    Focus focus = focusReader.read();
-                    if (focus == null || focus.window != value.focus.window
-                            || excluded(fresh, focus.packageName)) return;
-                    long identity = Binder.clearCallingIdentity();
-                    try {
-                        if (RecognitionStarter.start(fresh.context, entranceIntent()) != null) {
-                            lastNavigationLaunch = SystemClock.uptimeMillis();
-                            vibrate(40L);
-                            GestureSystemHook.log("navigation tap recognition requested");
-                        }
-                    } finally { Binder.restoreCallingIdentity(identity); }
-                } catch (Throwable error) { GestureSystemHook.log("navigation tap isolated: " + error); }
+                    long feedbackAt = SystemClock.uptimeMillis();
+                    vibrate(40L);
+                    Intent entrance = entranceIntent().putExtra("xiaobu.navigation.hapticAt", feedbackAt);
+                    if (RecognitionStarter.start(fresh.context, entrance) != null) {
+                        lastNavigationLaunch = SystemClock.uptimeMillis();
+                        GestureSystemHook.log("navigation tap recognition requested; feedbackMs="
+                                + (feedbackAt - upTime) + " dispatchMs=" + (lastNavigationLaunch - feedbackAt));
+                    }
+                } finally { Binder.restoreCallingIdentity(identity); }
+            } catch (Throwable error) { GestureSystemHook.log("navigation tap isolated: " + error); }
         });
     }
 
@@ -423,14 +500,16 @@ final class LongPressBackend {
 
     private void beginFinalCheck(final Candidate value) {
         try {
-            if (!valid(value)) { discard(value); return; }
+            Handler target = handler;
+            if (target == null || !valid(value)) { discard(value); return; }
             // A slow or dead provider must not stall the input receiver, nor trigger a
             // long-delayed recognition after an unrelated later gesture.
             value.expiry = () -> { if (presses.current() == value) discard(value); };
-            handler.postAtTime(value.expiry, value.deadline + CONFIG_CHECK_BUDGET_MS);
+            target.postAtTime(value.expiry, value.deadline + CONFIG_CHECK_BUDGET_MS);
             queries.execute(() -> {
                 Snapshot fresh = readSnapshot();
-                handler.post(() -> finishFinalCheck(value, fresh));
+                Handler postTarget = handler;
+                if (postTarget != null) postTarget.post(() -> finishFinalCheck(value, fresh));
             });
         } catch (Throwable error) {
             discard(value);
@@ -509,7 +588,8 @@ final class LongPressBackend {
         cancelPending("input callback failure");
         // Disposal is posted so the current event is finished before its receiver
         // releases the native channel.
-        handler.post(() -> {
+        Handler target = handler;
+        if (target != null) target.post(() -> {
             if (!monitorFailed) {
                 monitorFailed = true;
                 GestureSystemHook.log("input callback failed; gesture disabled: " + error);
@@ -520,8 +600,11 @@ final class LongPressBackend {
 
     private void discard(Candidate value) {
         value.cancelled = true;
-        if (value.trigger != null) handler.removeCallbacks(value.trigger);
-        if (value.expiry != null) handler.removeCallbacks(value.expiry);
+        Handler target = handler;
+        if (target != null) {
+            if (value.trigger != null) target.removeCallbacks(value.trigger);
+            if (value.expiry != null) target.removeCallbacks(value.expiry);
+        }
         presses.clear(value);
     }
 
@@ -560,11 +643,28 @@ final class LongPressBackend {
         }
     }
 
+    private UserManager userManager(Context context) {
+        UserManager users = cachedUsers;
+        if (users == null && context != null) {
+            users = (UserManager) context.getSystemService(Context.USER_SERVICE);
+            if (users != null) cachedUsers = users;
+        }
+        return users;
+    }
+
     private boolean deviceAvailable(Context context) {
         try {
-            PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-            KeyguardManager keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
-            UserManager users = (UserManager) context.getSystemService(Context.USER_SERVICE);
+            PowerManager power = cachedPower;
+            if (power == null) {
+                power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                if (power != null) cachedPower = power;
+            }
+            KeyguardManager keyguard = cachedKeyguard;
+            if (keyguard == null) {
+                keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+                if (keyguard != null) cachedKeyguard = keyguard;
+            }
+            UserManager users = userManager(context);
             return power != null && power.isInteractive() && keyguard != null
                     && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
                     && users != null && users.isUserUnlocked();
@@ -586,13 +686,18 @@ final class LongPressBackend {
     }
 
     private long nativeTimeout() {
+        long cached = cachedNativeTimeout;
+        if (cached >= 0L) return cached;
+        long resolved;
         try {
             Class<?> nativeGesture = Class.forName(
                     "com.android.server.oplus.input.exinputservice.globalgesture.OplusScreenDirectManager", false, loader);
-            return GestureSystemHook.field(nativeGesture, "LONG_PRESS_TIME").getLong(null);
+            resolved = GestureSystemHook.field(nativeGesture, "LONG_PRESS_TIME").getLong(null);
         } catch (Throwable ignored) {
-            return ViewConfiguration.getLongPressTimeout();
+            resolved = ViewConfiguration.getLongPressTimeout();
         }
+        cachedNativeTimeout = resolved;
+        return resolved;
     }
 
     private static boolean excluded(Snapshot settings, String name) {
@@ -618,18 +723,29 @@ final class LongPressBackend {
         }
     }
 
-    private static int currentUserId() throws Exception {
-        Class<?> manager = Class.forName("android.app.ActivityManager");
-        return (Integer) GestureSystemHook.method(manager, "getCurrentUser").invoke(null);
+    private int currentUserId() throws Exception {
+        Method getCurrentUser = cachedGetCurrentUser;
+        if (getCurrentUser == null) {
+            Class<?> manager = Class.forName("android.app.ActivityManager");
+            getCurrentUser = GestureSystemHook.method(manager, "getCurrentUser");
+            cachedGetCurrentUser = getCurrentUser;
+        }
+        return (Integer) getCurrentUser.invoke(null);
     }
 
     private Context contextForUser(int user) throws Exception {
-        Class<?> handle = Class.forName("android.os.UserHandle");
-        Constructor<?> constructor = handle.getDeclaredConstructor(int.class);
-        constructor.setAccessible(true);
-        Object value = constructor.newInstance(user);
-        return (Context) GestureSystemHook.method(Context.class, "createContextAsUser", handle, int.class)
-                .invoke(systemContext, value, 0);
+        Constructor<?> ctor = cachedUserHandleCtor;
+        Method create = cachedCreateContextAsUser;
+        if (ctor == null || create == null) {
+            Class<?> handle = Class.forName("android.os.UserHandle");
+            ctor = handle.getDeclaredConstructor(int.class);
+            ctor.setAccessible(true);
+            create = GestureSystemHook.method(Context.class, "createContextAsUser", handle, int.class);
+            cachedUserHandleCtor = ctor;
+            cachedCreateContextAsUser = create;
+        }
+        Object value = ctor.newInstance(user);
+        return (Context) create.invoke(systemContext, value, 0);
     }
 
     private void vibrate() {
@@ -638,7 +754,11 @@ final class LongPressBackend {
 
     private void vibrate(long durationMs) {
         try {
-            Vibrator vibrator = (Vibrator) systemContext.getSystemService(Context.VIBRATOR_SERVICE);
+            Vibrator vibrator = cachedVibrator;
+            if (vibrator == null) {
+                vibrator = (Vibrator) systemContext.getSystemService(Context.VIBRATOR_SERVICE);
+                if (vibrator != null) cachedVibrator = vibrator;
+            }
             if (vibrator != null && vibrator.hasVibrator()) {
                 vibrator.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE));
             }
@@ -738,7 +858,5 @@ final class LongPressBackend {
                 return new Focus(window, layout.packageName);
             } catch (Throwable ignored) { return null; }
         }
-
-
     }
 }

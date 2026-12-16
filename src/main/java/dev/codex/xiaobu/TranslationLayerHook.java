@@ -19,6 +19,7 @@ final class TranslationLayerHook {
     private static final ThreadLocal<Boolean> addingTranslation = new ThreadLocal<Boolean>();
     private static final Map<Object, Boolean> tokens =
             Collections.synchronizedMap(new WeakHashMap<Object, Boolean>());
+    private static volatile boolean hasTrackedTokens;
     private static volatile boolean ready;
 
     static void install(ClassLoader loader) {
@@ -37,25 +38,30 @@ final class TranslationLayerHook {
             token.getDeclaredMethod("getWindowLayerFromType");
             hooks.add(XposedBridge.hookAllMethods(service, "addWindow", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) {
-                    hook.setObjectExtra("xiaobu.previousTranslation", addingTranslation.get());
-                    addingTranslation.set(Boolean.FALSE);
                     if (!ready || hook.args.length < 3) return;
+                    Object params = hook.args[2];
+                    if (!(params instanceof WindowManager.LayoutParams)) return;
+                    WindowManager.LayoutParams layout = (WindowManager.LayoutParams) params;
+                    if (layout.type != OVERLAY || !TRANSLATE.equals(layout.packageName)) return;
                     try {
-                        Object params = hook.args[2];
-                        if (!(params instanceof WindowManager.LayoutParams)) return;
-                        WindowManager.LayoutParams layout = (WindowManager.LayoutParams) params;
-                        if (layout.type != OVERLAY || !TRANSLATE.equals(layout.packageName)) return;
                         Context app = (Context) context.get(hook.thisObject);
                         int actualUid = uid.getInt(hook.args[0]);
                         String[] packages = app.getPackageManager().getPackagesForUid(actualUid);
-                        if (packages != null) for (String name : packages) {
-                            if (TRANSLATE.equals(name)) addingTranslation.set(Boolean.TRUE);
+                        if (packages != null) {
+                            for (String name : packages) {
+                                if (TRANSLATE.equals(name)) {
+                                    hook.setObjectExtra("xiaobu.previousTranslation", addingTranslation.get());
+                                    addingTranslation.set(Boolean.TRUE);
+                                    return;
+                                }
+                            }
                         }
                     } catch (Throwable ignored) {
                         // Unknown framework versions keep the original window placement.
                     }
                 }
                 @Override protected void afterHookedMethod(MethodHookParam hook) {
+                    if (!Boolean.TRUE.equals(addingTranslation.get())) return;
                     Object previous = hook.getObjectExtra("xiaobu.previousTranslation");
                     if (previous instanceof Boolean) addingTranslation.set((Boolean) previous);
                     else addingTranslation.remove();
@@ -67,6 +73,7 @@ final class TranslationLayerHook {
                         if (ready && Boolean.TRUE.equals(addingTranslation.get())
                                 && hook.args.length > 2 && Integer.valueOf(OVERLAY).equals(hook.args[2])) {
                             tokens.put(hook.thisObject, Boolean.TRUE);
+                            hasTrackedTokens = true;
                         }
                     } catch (Throwable ignored) { }
                 }
@@ -74,7 +81,7 @@ final class TranslationLayerHook {
             hooks.add(XposedHelpers.findAndHookMethod(token.getName(), loader, "getWindowLayerFromType",
                     new XC_MethodHook() {
                         @Override protected void afterHookedMethod(MethodHookParam hook) {
-                            if (ready && tokens.containsKey(hook.thisObject)
+                            if (ready && hasTrackedTokens && tokens.containsKey(hook.thisObject)
                                     && hook.getResult() instanceof Integer) {
                                 hook.setResult(Math.max(LAYER, (Integer) hook.getResult()));
                             }

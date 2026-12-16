@@ -7,13 +7,23 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import java.lang.reflect.Method;
 
 /** Independent bottom touch surface, including when navigation UI is hidden. */
 final class NavigationTapShield {
+    private static final Method SET_FIT_INSETS_TYPES = resolveSetFitInsetsTypes();
     private final WindowManager windows;
     private final View view;
     private final Rect bounds = new Rect();
     private boolean attached;
+
+    private static Method resolveSetFitInsetsTypes() {
+        try {
+            return GestureSystemHook.method(WindowManager.LayoutParams.class, "setFitInsetsTypes", int.class);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
 
     NavigationTapShield(Context context) {
         windows = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
@@ -30,6 +40,7 @@ final class NavigationTapShield {
     void update(Rect target) {
         if (target == null) { remove(); return; }
         if (attached && bounds.equals(target)) return;
+        if (windows == null) throw new IllegalStateException("WindowManager unavailable");
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                 // Independent system_server window, not the navigation bar itself.
                 // TYPE_SYSTEM_ERROR suppresses lower windows' brightness overrides.
@@ -47,7 +58,7 @@ final class NavigationTapShield {
         params.setTitle("XiaobuNavigationTapShield");
         params.layoutInDisplayCutoutMode = 3 /* ALWAYS */;
         try {
-            GestureSystemHook.method(params.getClass(), "setFitInsetsTypes", int.class).invoke(params, 0);
+            if (SET_FIT_INSETS_TYPES != null) SET_FIT_INSETS_TYPES.invoke(params, 0);
             if (attached) windows.updateViewLayout(view, params);
             else { windows.addView(view, params); attached = true; }
             bounds.set(target);
@@ -58,9 +69,13 @@ final class NavigationTapShield {
     }
 
     void remove() {
-        if (!attached) return;
+        if (!attached) {
+            bounds.setEmpty();
+            return;
+        }
         attached = false;
         bounds.setEmpty();
+        if (windows == null) return;
         try { windows.removeViewImmediate(view); }
         catch (Throwable error) { GestureSystemHook.log("navigation surface removal isolated: " + error); }
     }

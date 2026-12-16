@@ -20,12 +20,13 @@ $XposedJar = (Resolve-Path -LiteralPath $XposedJar).Path
 $R8Jar = (Resolve-Path -LiteralPath $R8Jar).Path
 $Aapt2 = (Resolve-Path -LiteralPath $Aapt2).Path
 $Keystore = (Resolve-Path -LiteralPath $Keystore).Path
-[xml]$manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'src/main/AndroidManifest.xml')
+[xml]$manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'src/main/AndroidManifest.xml')
 $version = $manifest.manifest.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
 $build = Join-Path $PSScriptRoot ('build/' + [Guid]::NewGuid().ToString('N'))
 $classes = Join-Path $build 'classes'
 $dex = Join-Path $build 'dex'
 New-Item -ItemType Directory -Path $classes, $dex -Force | Out-Null
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Assert-Exit([string]$step) {
     if ($LASTEXITCODE -ne 0) { throw "$step failed with exit code $LASTEXITCODE" }

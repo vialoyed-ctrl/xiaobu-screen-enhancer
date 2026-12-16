@@ -35,7 +35,25 @@ if 'Ly34;' in classes:
     assert 'CollectionParse$mergeImages$1' in code
     method(parser, 'D(Ljava/util/concurrent/CopyOnWriteArrayList;)V', True)
     assert 'collection/extract/a;->a(Landroid/graphics/Bitmap;Ljava/util/List;Ljava/util/concurrent/CopyOnWriteArrayList;)V' in method(parser, 'o(Landroid/graphics/Bitmap;Ljava/util/List;Ljava/util/concurrent/CopyOnWriteArrayList;)V', True)
-    for owner, signature in [('Ly34;','a:Landroid/graphics/Bitmap;'), ('Lig2;','b:Ljava/util/List;'), ('Lyz5;','f:Z'), ('Lyz5;','l:Landroid/graphics/Rect;'), ('Lyz5;','o:Ljava/util/ArrayList;'), ('Ldg0;','g:Landroid/graphics/Rect;'), ('Lfl0;','a:Landroid/graphics/Rect;'), ('Lfl0;','c:I')]:
+    method(parser, 'g(Landroid/content/Context;Ly34;Ly66;Ljava/util/List;Lkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;', False)
+    method(parser, 'h(Landroid/content/Context;Ly34;Ly66;Ljava/util/List;Lkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;', False)
+    method(parser, 'i(Landroid/content/Context;Ly34;Lkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;', False)
+    method('Lfj4;', 't(Landroid/content/Context;III)Z', True)
+    method('Lcom/coloros/colordirectservice/RemoteDirectService;', 'onBind(Landroid/content/Intent;)Landroid/os/IBinder;', False)
+    method('Lcom/oplus/vfxsdk/naive/COEEngine;', 'start()V', False)
+    method('Lcom/oplus/vfxsdk/naive/COEEngine;', 'stop()V', False)
+    method('Lcom/oplus/vfxsdk/naive/COEEngine;', 'isPlaying()Z', False)
+    method('Lcom/oplus/vfxsdk/naive/COEEngine;', 'onDestroy()V', False)
+    activity_type = 'Lcom/coloros/directui/ui/CollectInfoActivity;'
+    has_on_stop = False
+    while activity_type in classes:
+        _, activity_cls = classes[activity_type]
+        if any(m[0] == activity_type + '->onStop()V' for m in activity_cls['methods']):
+            has_on_stop = True
+            break
+        activity_type = activity_cls.get('super')
+    assert has_on_stop, 'CollectInfoActivity missing onStop()V in DEX hierarchy'
+    for owner, signature in [('Ly34;','a:Landroid/graphics/Bitmap;'), ('Ly34;','f:I'), ('Ly34;','r:I'), ('Lig2;','b:Ljava/util/List;'), ('Lyz5;','f:Z'), ('Lyz5;','l:Landroid/graphics/Rect;'), ('Lyz5;','o:Ljava/util/ArrayList;'), ('Ldg0;','g:Landroid/graphics/Rect;'), ('Lfl0;','a:Landroid/graphics/Rect;'), ('Lfl0;','c:I')]:
         field(owner, signature)
     print('PASS: 17.7.8 entry, scoped window precheck, visible images and native crop/sort contracts')
 else:

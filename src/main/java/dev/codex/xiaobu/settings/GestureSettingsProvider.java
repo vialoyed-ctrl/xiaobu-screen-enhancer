@@ -20,14 +20,28 @@ public final class GestureSettingsProvider extends ContentProvider {
     }
 
     @Override public Bundle call(String method, String arg, Bundle extras) {
+        android.content.Context context = getContext();
+        if (context == null) return null;
+        if ("scanOriginals".equals(method)) {
+            int caller = Binder.getCallingUid();
+            boolean allowed = caller == Process.myUid() || caller == 1000;
+            String[] packages = context.getPackageManager().getPackagesForUid(caller);
+            if (packages != null) for (String name : packages) {
+                if ("com.coolapk.market".equals(name) || "com.coloros.colordirectservice".equals(name)) allowed = true;
+            }
+            if (!allowed) throw new SecurityException("Unsupported original-image reader");
+            Bundle result = new Bundle();
+            result.putBoolean("scanOriginals", GestureConfig.scanOriginals(context));
+            return result;
+        }
         enforceReader();
         if (!"get".equals(method)) throw new IllegalArgumentException("Only the get operation is supported");
         Bundle result = new Bundle();
-        result.putBoolean("enabled", GestureConfig.enabled(getContext()));
-        result.putBoolean("navigationTap", GestureConfig.navigationTap(getContext()));
+        result.putBoolean("enabled", GestureConfig.enabled(context));
+        result.putBoolean("navigationTap", GestureConfig.navigationTap(context));
         result.putBoolean("observerConnected", GestureObserverService.isConnected());
-        result.putString("excluded", GestureConfig.excludedString(getContext()));
-        result.putInt("timeoutMs", GestureConfig.timeoutMs(getContext()));
+        result.putString("excluded", GestureConfig.excludedString(context));
+        result.putInt("timeoutMs", GestureConfig.timeoutMs(context));
         result.putLong("lastActionPopupTime", GestureObserverService.lastActionPopupTime());
         result.putString("lastActionPopupPackage", GestureObserverService.lastActionPopupPackage());
         return result;

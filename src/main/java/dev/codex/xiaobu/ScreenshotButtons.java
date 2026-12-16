@@ -10,8 +10,10 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -27,18 +29,69 @@ final class ScreenshotButtons {
         try { if (!bitmap.isRecycled()) bitmap.recycle(); }
         catch (Throwable error) { log("picture release failed", error); }
     });
-    private static final Map<Object, Binding> bindings = new WeakHashMap<Object, Binding>();
+    private static final Map<Object, Binding> bindings = Collections.synchronizedMap(new WeakHashMap<Object, Binding>());
     private static final ThreadLocal<ArrayDeque<Long>> captures = new ThreadLocal<ArrayDeque<Long>>();
-    private static boolean attempted;
+    private static boolean captureAttempted;
+    private static boolean uiAttempted;
     private static volatile boolean ready;
+    private static volatile NativeUi cachedUi;
 
     static synchronized void install(ClassLoader loader) {
-        if (attempted) return;
-        attempted = true;
+        boolean modern = HostLayout.isModern(loader);
+        installCaptureHook(loader, modern);
+        installUiHooks(loader, modern);
+    }
+
+    /** Phase 1: intercept native screenshot capture before CollectInfoActivity starts. */
+    static synchronized void installCaptureHook(ClassLoader loader, boolean modern) {
+        if (captureAttempted) return;
+        captureAttempted = true;
         try {
-            final NativeUi ui = new NativeUi(loader);
+            Class<?> capture = Class.forName(modern ? "wb0" : "com.oplus.infocollection.collection.common.b", false, loader);
+            Method captureMethod = modern
+                    ? capture.getDeclaredMethod("a", Context.class, String.class, Rect.class, boolean.class, int.class)
+                    : capture.getDeclaredMethod("c", Context.class, String.class, Rect.class, boolean.class);
+            if (captureMethod.getReturnType() != Bitmap.class || !Modifier.isStatic(captureMethod.getModifiers())) {
+                throw new NoSuchMethodException("Unknown capture contract");
+            }
+            XposedBridge.hookMethod(captureMethod, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam hook) {
+                    if (!ready) return;
+                    ArrayDeque<Long> stack = captures.get();
+                    if (stack == null) { stack = new ArrayDeque<Long>(); captures.set(stack); }
+                    // Invalidate the old picture before the native capture can fail or throw.
+                    stack.push(CAPTURES.beginCapture());
+                }
+                @Override protected void afterHookedMethod(MethodHookParam hook) {
+                    ArrayDeque<Long> stack = captures.get();
+                    if (stack == null || stack.isEmpty()) return;
+                    long id = stack.pop();
+                    if (stack.isEmpty()) captures.remove();
+                    Bitmap retained = null;
+                    try {
+                        Object result = hook.getResult();
+                        if (CAPTURES.isGeneration(id) && result instanceof Bitmap) {
+                            Bitmap source = (Bitmap) result;
+                            if (!source.isRecycled()) retained = source.copy(Bitmap.Config.ARGB_8888, false);
+                            if (retained == null) throw new IllegalStateException("Capture copy returned null");
+                        }
+                    } catch (Throwable error) { log("picture copy failed", error); }
+                    finally { CAPTURES.publish(id, retained); }
+                }
+            });
+        } catch (Throwable error) {
+            log("screenshot capture hook unavailable; native cards retained", error);
+        }
+    }
+
+    /** Phase 2: install DirectCardAlert/CollectInfoActivity hooks and return shared NativeUi. */
+    static synchronized NativeUi installUiHooks(ClassLoader loader, boolean modern) {
+        if (uiAttempted) return cachedUi;
+        uiAttempted = true;
+        try (HookTransaction hooks = new HookTransaction()) {
+            final NativeUi ui = new NativeUi(loader, modern);
             // These callbacks are inert until every required hook below is installed.
-            XposedHelpers.findAndHookMethod(ui.alert.getName(), loader, ui.clickName, int.class, View.class,
+            hooks.add(XposedHelpers.findAndHookMethod(ui.alert.getName(), loader, ui.clickName, int.class, View.class,
                     new XC_MethodHook() {
                         @Override protected void beforeHookedMethod(MethodHookParam hook) {
                             if (!ready) return;
@@ -47,7 +100,7 @@ final class ScreenshotButtons {
                                 if (binding == null) return;
                                 List<?> list = (List<?>) ui.cards.get(hook.thisObject);
                                 int index = (Integer) hook.args[0];
-                                if (index < 0 || index >= list.size()) return;
+                                if (list == null || index < 0 || index >= list.size()) return;
                                 Object card = list.get(index);
                                 boolean search = card == binding.searchCard;
                                 if (!search && card != binding.saveCard) {
@@ -64,38 +117,17 @@ final class ScreenshotButtons {
                                 else ScreenshotActions.saveAndClose(alert, binding, ui);
                             } catch (Throwable error) { log("screenshot action failed", error); }
                         }
-                    });
-            XposedBridge.hookMethod(ui.captureMethod, new XC_MethodHook() {
-                        @Override protected void beforeHookedMethod(MethodHookParam hook) {
-                            if (!ready) return;
-                            ArrayDeque<Long> stack = captures.get();
-                            if (stack == null) { stack = new ArrayDeque<Long>(); captures.set(stack); }
-                            // Invalidate the old picture before the native capture can fail or throw.
-                            stack.push(CAPTURES.beginCapture());
-                        }
-                        @Override protected void afterHookedMethod(MethodHookParam hook) {
-                            ArrayDeque<Long> stack = captures.get();
-                            if (stack == null || stack.isEmpty()) return;
-                            long id = stack.pop();
-                            if (stack.isEmpty()) captures.remove();
-                            Bitmap retained = null;
-                            try {
-                                Object result = hook.getResult();
-                                if (CAPTURES.isGeneration(id) && result instanceof Bitmap) {
-                                    Bitmap source = (Bitmap) result;
-                                    if (!source.isRecycled()) retained = source.copy(Bitmap.Config.ARGB_8888, false);
-                                    if (retained == null) throw new IllegalStateException("Capture copy returned null");
-                                }
-                            } catch (Throwable error) { log("picture copy failed", error); }
-                            finally { CAPTURES.publish(id, retained); }
-                        }
-                    });
-            if (XposedBridge.hookAllMethods(ui.activity, "onDestroy", new XC_MethodHook() {
+                    }));
+            hooks.add(XposedBridge.hookAllMethods(ui.activity, "onDestroy", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) {
                     if (!ready) return;
                     try {
                         Activity activity = (Activity) hook.thisObject;
-                        for (Binding binding : new ArrayList<Binding>(bindings.values())) {
+                        List<Binding> snapshot;
+                        synchronized (bindings) {
+                            snapshot = new ArrayList<Binding>(bindings.values());
+                        }
+                        for (Binding binding : snapshot) {
                             if (binding.activity.get() == activity) {
                                 binding.closed = true;
                                 if (!activity.isChangingConfigurations()) binding.session.endCapture(binding.generation);
@@ -103,8 +135,8 @@ final class ScreenshotButtons {
                         }
                     } catch (Throwable error) { log("screenshot UI release failed", error); }
                 }
-            }).isEmpty()) throw new NoSuchMethodException("Missing recognition activity teardown");
-            XposedHelpers.findAndHookMethod(ui.alert.getName(), loader, ui.refreshName, List.class, boolean.class,
+            }));
+            hooks.add(XposedHelpers.findAndHookMethod(ui.alert.getName(), loader, ui.refreshName, List.class, boolean.class,
                     new XC_MethodHook() {
                         @Override protected void beforeHookedMethod(MethodHookParam hook) {
                             if (!ready || !(hook.args[0] instanceof List)) return;
@@ -115,8 +147,8 @@ final class ScreenshotButtons {
                                 bindings.put(alert, binding);
                             } catch (Throwable error) { log("card refresh retained", error); }
                         }
-                    });
-            if (XposedBridge.hookAllConstructors(ui.alert, new XC_MethodHook() {
+                    }));
+            hooks.add(XposedBridge.hookAllConstructors(ui.alert, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) {
                     if (!ready || hook.args.length != 5 || !(hook.args[0] instanceof Context)
                             || !(hook.args[3] instanceof List)) return;
@@ -128,13 +160,16 @@ final class ScreenshotButtons {
                         bindings.put(hook.thisObject, binding);
                     } catch (Throwable error) { log("initial cards retained", error); }
                 }
-            }).isEmpty()) throw new NoSuchMethodException("Missing recognition card constructor");
+            }));
+            hooks.commit();
+            cachedUi = ui;
             ready = true;
             XposedBridge.log("XiaobuLauncherHook: complete screenshot UI hooks installed");
         } catch (Throwable error) {
             ready = false;
             log("screenshot UI unavailable; native cards retained", error);
         }
+        return cachedUi;
     }
 
     private static Binding bindingFor(Object alert, Context context) {
@@ -179,13 +214,16 @@ final class ScreenshotButtons {
     }
 
     static Binding selectedImage(View menu, Bitmap source) {
+        if (menu == null || source == null || source.isRecycled()) return null;
+        Bitmap copy = source.copy(Bitmap.Config.ARGB_8888, false);
+        if (copy == null) return null;
         Binding old = bindings.remove(menu);
         if (old != null) { old.closed = true; old.session.endCapture(old.generation); }
         ScreenshotSession<Bitmap> session = new ScreenshotSession<Bitmap>(bitmap -> {
             if (!bitmap.isRecycled()) bitmap.recycle();
         });
         long generation = session.beginCapture();
-        session.publish(generation, source.copy(Bitmap.Config.ARGB_8888, false));
+        session.publish(generation, copy);
         Binding binding = new Binding(session, generation, ScreenshotActions.activity(menu.getContext()));
         bindings.put(menu, binding);
         return binding;
@@ -195,8 +233,6 @@ final class ScreenshotButtons {
     static final class NativeUi {
         final Class<?> alert;
         final Class<?> activity;
-        final Class<?> capture;
-        final Method captureMethod;
         final String clickName;
         final String refreshName;
         final Field cards;
@@ -217,23 +253,15 @@ final class ScreenshotButtons {
         final Object unit;
 
         NativeUi(ClassLoader loader) throws Exception {
+            this(loader, HostLayout.isModern(loader));
+        }
+
+        NativeUi(ClassLoader loader, boolean modern) throws Exception {
             this.loader = loader;
             alert = Class.forName("com.coloros.directui.ui.DirectCardAlert", false, loader);
             activity = Class.forName("com.coloros.directui.ui.CollectInfoActivity", false, loader);
-            // These are two complete, APK-validated R8 layouts. Do not mix members
-            // from different releases or guess by broad method-shape matching.
-            boolean modern;
-            try { alert.getDeclaredMethod("j", int.class, View.class); modern = true; }
-            catch (NoSuchMethodException legacy) { modern = false; }
             clickName = modern ? "j" : "a";
             refreshName = modern ? "v" : "Z";
-            capture = Class.forName(modern ? "wb0" : "com.oplus.infocollection.collection.common.b", false, loader);
-            captureMethod = modern
-                    ? capture.getDeclaredMethod("a", Context.class, String.class, Rect.class, boolean.class, int.class)
-                    : capture.getDeclaredMethod("c", Context.class, String.class, Rect.class, boolean.class);
-            if (captureMethod.getReturnType() != Bitmap.class
-                    || !java.lang.reflect.Modifier.isStatic(captureMethod.getModifiers()))
-                throw new NoSuchMethodException("Unknown capture contract");
             cards = alert.getDeclaredField(modern ? "o" : "n");
             cards.setAccessible(true);
             if (!List.class.isAssignableFrom(cards.getType())) throw new NoSuchFieldException("Unknown card list");
@@ -319,7 +347,7 @@ final class ScreenshotButtons {
         binding.closed = true;
         binding.session.endCapture(binding.generation);
         Object popup = binding.popup.get();
-        if (popup != null && ui.popupDismiss != null) {
+        if (popup != null && ui != null && ui.popupDismiss != null) {
             try { ui.popupDismiss.invoke(popup); }
             catch (Throwable error) { log("selection popup release failed", error); }
         }

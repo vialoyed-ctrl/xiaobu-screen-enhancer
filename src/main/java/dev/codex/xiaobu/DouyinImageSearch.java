@@ -38,20 +38,31 @@ final class DouyinImageSearch {
                     + " app_process /system/bin dev.codex.xiaobu.DouyinRootBridge "
                     + quote(target.sourceDir) + " " + quote(destination) + "\n";
             Process process = new ProcessBuilder("su", "-c", script).redirectErrorStream(true).start();
+            final java.io.ByteArrayOutputStream log = new java.io.ByteArrayOutputStream();
+            Thread drainer = new Thread(() -> {
+                byte[] b = new byte[1024];
+                try (InputStream in = process.getInputStream()) {
+                    int n;
+                    while ((n = in.read(b)) != -1) {
+                        if (log.size() < 32768) log.write(b, 0, Math.min(n, 32768 - log.size()));
+                    }
+                } catch (Throwable ignored) { }
+            }, "XiaobuDouyinDrainer");
+            drainer.setDaemon(true);
+            drainer.start();
             try {
                 if (!process.waitFor(20, TimeUnit.SECONDS)) throw new java.io.IOException("Root handoff timed out");
-                java.io.ByteArrayOutputStream log = new java.io.ByteArrayOutputStream();
-                byte[] b = new byte[1024]; int n;
-                try (InputStream in = process.getInputStream()) {
-                    while ((n = in.read(b)) != -1) { if (log.size() + n > 32768) break; log.write(b, 0, n); }
-                }
+                drainer.join(1000L);
                 String result = new String(log.toByteArray(), StandardCharsets.UTF_8);
                 if (process.exitValue() != 0 || !result.contains("XIAOBU_DOUYIN_STARTED")) {
                     android.util.Log.w("XiaobuDouyin", "root handoff failed: " + result);
                     throw new java.io.IOException("Root handoff rejected");
                 }
                 android.util.Log.i("XiaobuDouyin", "photo question screenshot delivered");
-            } finally { process.destroy(); }
+            } finally {
+                if (process.isAlive()) process.destroyForcibly();
+                else process.destroy();
+            }
         } finally { stage.delete(); }
     }
     static String quote(String value) { return "'" + value.replace("'", "'\\''") + "'"; }

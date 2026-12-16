@@ -80,6 +80,16 @@ public final class GestureSettingsActivity extends Activity {
         subtitle.setPadding(0, dp(8), 0, dp(20));
         content.addView(subtitle);
 
+        LinearLayout originals = card(content, "图片提取");
+        Switch scanOriginals = new Switch(this);
+        scanOriginals.setText("扫描原图");
+        scanOriginals.setTextSize(17);
+        scanOriginals.setTextColor(INK);
+        scanOriginals.setChecked(GestureConfig.scanOriginals(this));
+        scanOriginals.setOnCheckedChangeListener((button, checked) -> GestureConfig.setScanOriginals(this, checked));
+        originals.addView(scanOriginals, new LinearLayout.LayoutParams(-1, dp(52)));
+        originals.addView(text("提取酷安当前屏幕可见图片的原图，支持实况照片。需要联网，扫描时间可能增加。请在 LSPosed 作用域中勾选酷安，并重新打开酷安。", 14, SECONDARY));
+
         LinearLayout navigation = card(content, "底部触碰识屏");
         Switch navigationTap = new Switch(this);
         navigationTap.setText("轻点底部区域唤起识屏");
@@ -182,7 +192,11 @@ public final class GestureSettingsActivity extends Activity {
 
     @Override protected void onDestroy() {
         destroyed = true;
-        if (activeDialog != null) activeDialog.dismiss();
+        if (activeDialog != null) {
+            try { if (activeDialog.isShowing()) activeDialog.dismiss(); }
+            catch (RuntimeException ignored) { }
+            activeDialog = null;
+        }
         appLoader.shutdownNow();
         super.onDestroy();
     }
@@ -292,7 +306,9 @@ public final class GestureSettingsActivity extends Activity {
                 }).setNegativeButton("取消", null).create();
         activeDialog = dialog;
         dialog.show();
-        appLoader.execute(new Runnable() {
+        if (destroyed) return;
+        try {
+            appLoader.execute(new Runnable() {
             @Override public void run() {
                 final List<AppEntry> apps = new ArrayList<AppEntry>();
                 try {
@@ -331,6 +347,7 @@ public final class GestureSettingsActivity extends Activity {
                 });
             }
         });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) { }
     }
 
     private final class AppAdapter extends BaseAdapter {

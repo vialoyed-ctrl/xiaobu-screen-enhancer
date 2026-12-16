@@ -21,6 +21,7 @@ import java.util.concurrent.Executors;
 public final class WebSearchActivity extends Activity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "XiaobuWebUpload"));
     private volatile boolean destroyed;
+    private boolean uploading;
     private int engine;
     private Uri image;
     private TextView message;
@@ -58,45 +59,60 @@ public final class WebSearchActivity extends Activity {
     }
 
     private void upload() {
+        if (destroyed || uploading) return;
+        uploading = true;
         android.util.Log.i("XiaobuWebSearch", "upload.begin engine=" + engine);
         message.setText(engine == 2 ? "正在打开抖音拍照问…" : "正在使用 " + WebSearchRoutes.name(engine) + " 识图…");
         progress.setVisibility(android.view.View.VISIBLE);
         retry.setVisibility(android.view.View.GONE);
-        worker.execute(() -> {
-            try {
-                if (engine == 2) {
-                    DouyinImageSearch.open(getApplicationContext(), image);
-                    runOnUiThread(() -> { if (!destroyed) finish(); });
-                    return;
+        try {
+            worker.execute(() -> {
+                try {
+                    if (engine == 2) {
+                        DouyinImageSearch.open(getApplicationContext(), image);
+                        runOnUiThread(() -> { uploading = false; if (!destroyed) finish(); });
+                        return;
+                    }
+                    byte[] compressed = searchImage();
+                    android.util.Log.i("XiaobuWebSearch", "image.ready engine=" + engine + " bytes=" + compressed.length);
+                    String link = WebImageSearch.upload(new ByteArrayInputStream(compressed), engine, host ->
+                            runOnUiThread(() -> { if (!destroyed) message.setText("正在上传到 " + host + "…"); }));
+                    android.util.Log.i("XiaobuWebSearch", "result.ready engine=" + engine + " active=" + !destroyed);
+                    runOnUiThread(() -> { uploading = false; if (!destroyed) { result = link; openResult(); } });
+                } catch (Exception error) {
+                    android.util.Log.i("XiaobuWebSearch", "upload.error engine=" + engine + " type=" + error.getClass().getSimpleName());
+                    String detail = engine == 2 ? "无法打开抖音拍照问，请确认模块已获得 root 权限且抖音版本受支持"
+                            : error instanceof java.net.SocketTimeoutException ? "连接超时，请检查网络后重试"
+                            : error instanceof javax.net.ssl.SSLException ? "安全连接失败，请检查网络"
+                            : error instanceof java.net.UnknownHostException ? "无法连接识图服务，请检查网络"
+                            : "上传失败，请重试（" + error.getClass().getSimpleName() + "）";
+                    runOnUiThread(() -> {
+                        uploading = false;
+                        if (!destroyed) { message.setText(detail); progress.setVisibility(android.view.View.GONE); retry.setVisibility(android.view.View.VISIBLE); }
+                    });
                 }
-                byte[] compressed = searchImage();
-                android.util.Log.i("XiaobuWebSearch", "image.ready engine=" + engine + " bytes=" + compressed.length);
-                String link = WebImageSearch.upload(new ByteArrayInputStream(compressed), engine, host ->
-                        runOnUiThread(() -> { if (!destroyed) message.setText("正在上传到 " + host + "…"); }));
-                android.util.Log.i("XiaobuWebSearch", "result.ready engine=" + engine + " active=" + !destroyed);
-                runOnUiThread(() -> { if (!destroyed) { result = link; openResult(); } });
-            } catch (Exception error) {
-                android.util.Log.i("XiaobuWebSearch", "upload.error engine=" + engine + " type=" + error.getClass().getSimpleName());
-                String detail = engine == 2 ? "无法打开抖音拍照问，请确认模块已获得 root 权限且抖音版本受支持"
-                        : error instanceof java.net.SocketTimeoutException ? "连接超时，请检查网络后重试"
-                        : error instanceof javax.net.ssl.SSLException ? "安全连接失败，请检查网络"
-                        : error instanceof java.net.UnknownHostException ? "无法连接识图服务，请检查网络"
-                        : "上传失败，请重试（" + error.getClass().getSimpleName() + "）";
-                runOnUiThread(() -> { if (!destroyed) { message.setText(detail); progress.setVisibility(android.view.View.GONE); retry.setVisibility(android.view.View.VISIBLE); } });
-            }
-        });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            uploading = false;
+        }
     }
 
     private byte[] searchImage() throws Exception {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
-        try (InputStream input = getContentResolver().openInputStream(image)) { BitmapFactory.decodeStream(input, null, bounds); }
+        try (InputStream input = getContentResolver().openInputStream(image)) {
+            if (input == null) throw new java.io.IOException("Screenshot unavailable");
+            BitmapFactory.decodeStream(input, null, bounds);
+        }
         if (bounds.outWidth < 1 || bounds.outHeight < 1 || bounds.outWidth > 20000 || bounds.outHeight > 20000) throw new java.io.IOException("Invalid image dimensions");
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inSampleSize = 1;
         while (Math.max(bounds.outWidth, bounds.outHeight) / options.inSampleSize > 1600) options.inSampleSize *= 2;
         Bitmap bitmap;
-        try (InputStream input = getContentResolver().openInputStream(image)) { bitmap = BitmapFactory.decodeStream(input, null, options); }
+        try (InputStream input = getContentResolver().openInputStream(image)) {
+            if (input == null) throw new java.io.IOException("Screenshot unavailable");
+            bitmap = BitmapFactory.decodeStream(input, null, options);
+        }
         if (bitmap == null) throw new java.io.IOException("Screenshot unavailable");
         try {
             ByteArrayOutputStream output = new ByteArrayOutputStream();

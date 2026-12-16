@@ -38,3 +38,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Web image route test failed' }
 if ($LASTEXITCODE -ne 0) { throw 'Search image cache test compilation failed' }
 & java -cp $testClasses dev.codex.xiaobu.SearchImageCacheTest
 if ($LASTEXITCODE -ne 0) { throw 'Search image cache test failed' }
+
+& javac -encoding UTF-8 -d $testClasses (Join-Path $production 'CoolapkOriginalPolicy.java') (Join-Path $PSScriptRoot 'tests/dev/codex/xiaobu/CoolapkOriginalPolicyTest.java')
+if ($LASTEXITCODE -ne 0) { throw 'Coolapk original policy test compilation failed' }
+& java -cp $testClasses dev.codex.xiaobu.CoolapkOriginalPolicyTest
+if ($LASTEXITCODE -ne 0) { throw 'Coolapk original policy test failed' }
+
+& javac -encoding UTF-8 -d $testClasses (Join-Path $production 'gesture/KeepAlivePolicy.java') (Join-Path $PSScriptRoot 'tests/java/dev/codex/xiaobu/gesture/KeepAlivePolicyTest.java')
+if ($LASTEXITCODE -ne 0) { throw 'KeepAlive policy test compilation failed' }
+& java -cp $testClasses dev.codex.xiaobu.gesture.KeepAlivePolicyTest
+if ($LASTEXITCODE -ne 0) { throw 'KeepAlive policy test failed' }

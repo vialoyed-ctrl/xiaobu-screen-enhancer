@@ -1,20 +1,19 @@
 package dev.codex.xiaobu;
 
-import android.graphics.PointF;
-import android.graphics.Canvas;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Paint;
-
+import android.graphics.PointF;
 import android.graphics.RectF;
-
 import android.icu.text.BreakIterator;
-import android.view.View;
 import android.view.MotionEvent;
+import android.view.View;
 import java.lang.ref.WeakReference;
-
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -26,56 +25,70 @@ import de.robv.android.xposed.XposedHelpers;
 /** Changes native hit selection boundaries. Never creates, moves or replaces a view. */
 final class InPlaceWordSelection {
     private static volatile boolean installed;
-    private static final Map<Object, Index> indices = new WeakHashMap<>();
-    private static final Map<Object, Touch> touches = new WeakHashMap<>();
+    private static final Map<Object, Index> indices = Collections.synchronizedMap(new WeakHashMap<Object, Index>());
+    private static final Map<Object, Touch> touches = Collections.synchronizedMap(new WeakHashMap<Object, Touch>());
 
     static boolean ready() { return installed; }
 
     static void install(ClassLoader loader) {
-        try {
-            Contract ui = new Contract(loader);
+        install(loader, HostLayout.isModern(loader));
+    }
+
+    static void install(ClassLoader loader, boolean modern) {
+        try (HookTransaction hooks = new HookTransaction()) {
+            final Contract ui = new Contract(loader, modern);
             Class<?> nativeView = Class.forName("com.oplus.supertext.core.view.supertext.SuperTextView", false, loader);
-            Field viewModel = field(nativeView, "d");
-            XposedHelpers.findAndHookMethod(nativeView, ui.modern ? "D" : "e1", boolean.class, boolean.class, new XC_MethodHook() {
+            final Field viewModel = field(nativeView, "d");
+            hooks.add(XposedHelpers.findAndHookMethod(nativeView, ui.modern ? "D" : "e1", boolean.class, boolean.class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) throws Throwable {
                     if (installed && indices.containsKey(viewModel.get(hook.thisObject))) hook.args[0] = false;
                 }
-            });
+            }));
             // Keep native text pixels, backgrounds and geometry. Tint only the native selection paint.
             Class<?> renderer = Class.forName(ui.modern ? "tc5"
                     : "com.oplus.supertext.core.view.supertext.SuperTextRender", false, loader);
-            Field rendererModel = field(renderer, ui.modern ? "b" : "c"), selectionPaint = field(renderer, "l");
-            Field viewRenderer = ui.modern ? field(nativeView, "f") : null;
-            Map<Object, Integer> paintColors = new WeakHashMap<>();
+            final Field rendererModel = field(renderer, ui.modern ? "b" : "c"), selectionPaint = field(renderer, "l");
+            final Field viewRenderer = ui.modern ? field(nativeView, "f") : null;
+            final Map<Object, Integer> paintColors = Collections.synchronizedMap(new WeakHashMap<Object, Integer>());
             XC_MethodHook tint = new XC_MethodHook() {
                 private Object renderer(Object owner) throws Exception {
                     return viewRenderer == null ? owner : viewRenderer.get(owner);
                 }
-                @Override protected void beforeHookedMethod(MethodHookParam hook) throws Throwable {
+                @Override protected void beforeHookedMethod(MethodHookParam hook) {
                     if (!installed) return;
-                    Object render = renderer(hook.thisObject);
-                    Object model = rendererModel.get(render);
-                    Index index = indices.get(model);
-                    if (index == null || !index.ownedSelection || index.data.get() != ui.data.get(model)) return;
-                    Paint paint = (Paint) selectionPaint.get(render);
-                    paintColors.put(hook.thisObject, paint.getColor());
-                    paint.setColor(0x73efb4c9);
+                    try {
+                        Object render = renderer(hook.thisObject);
+                        if (render == null) return;
+                        Object model = rendererModel.get(render);
+                        if (model == null) return;
+                        Index index = indices.get(model);
+                        if (index == null || !index.ownedSelection || index.data.get() != ui.data.get(model)) return;
+                        Paint paint = (Paint) selectionPaint.get(render);
+                        if (paint == null) return;
+                        paintColors.put(hook.thisObject, paint.getColor());
+                        paint.setColor(0x73efb4c9);
+                    } catch (Throwable ignored) { }
                 }
-                @Override protected void afterHookedMethod(MethodHookParam hook) throws Throwable {
+                @Override protected void afterHookedMethod(MethodHookParam hook) {
                     Integer previous = paintColors.remove(hook.thisObject);
-                    if (previous != null) ((Paint) selectionPaint.get(renderer(hook.thisObject))).setColor(previous);
+                    if (previous == null) return;
+                    try {
+                        Object render = renderer(hook.thisObject);
+                        Paint paint = render == null ? null : (Paint) selectionPaint.get(render);
+                        if (paint != null) paint.setColor(previous);
+                    } catch (Throwable ignored) { }
                 }
             };
-            // 17.7.8 inlines the renderer draw entry point into the view.
-            if (ui.modern) XposedHelpers.findAndHookMethod(nativeView, "onDraw", Canvas.class, tint);
-            else XposedHelpers.findAndHookMethod(renderer, "O", Canvas.class, int.class, int.class, Bitmap.class, tint);
-            XposedHelpers.findAndHookMethod(ui.model, ui.modern ? "l" : "G0", new XC_MethodHook() {
+            // 17.7.8/17.7.10 inlines the renderer draw entry point into the view.
+            if (ui.modern) hooks.add(XposedHelpers.findAndHookMethod(nativeView, "onDraw", Canvas.class, tint));
+            else hooks.add(XposedHelpers.findAndHookMethod(renderer, "O", Canvas.class, int.class, int.class, Bitmap.class, tint));
+            hooks.add(XposedHelpers.findAndHookMethod(ui.model, ui.modern ? "l" : "G0", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) {
                     Index index = indices.get(hook.thisObject);
                     if (index != null && index.ownedSelection) hook.setResult(true);
                 }
-            });
-            XposedHelpers.findAndHookMethod(ui.model, ui.modern ? "f" : "getSelectedText", new XC_MethodHook() {
+            }));
+            hooks.add(XposedHelpers.findAndHookMethod(ui.model, ui.modern ? "f" : "getSelectedText", new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam hook) throws Throwable {
                     Index index = indices.get(hook.thisObject);
                     if (index != null && index.ownedSelection && index.data.get() == ui.data.get(hook.thisObject)
@@ -83,32 +96,37 @@ final class InPlaceWordSelection {
                         hook.setResult(ui.modern ? ownedSelectedText(ui, hook.thisObject)
                                 : SelectedText.singleLine((String) hook.getResult()));
                 }
-            });
-            XposedHelpers.findAndHookMethod(ui.controller, ui.modern ? "j" : "a", MotionEvent.class, new XC_MethodHook() {
+            }));
+            hooks.add(XposedHelpers.findAndHookMethod(ui.controller, ui.modern ? "j" : "a", MotionEvent.class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam hook) {
                     if (!installed) return;
                     try {
                         MotionEvent event = (MotionEvent) hook.args[0];
                         Object model = ui.controllerModel.get(hook.thisObject);
+                        if (event == null || model == null) return;
                         Touch touch = touches.get(hook.thisObject);
                         int action = event.getActionMasked();
                         if (action == MotionEvent.ACTION_DOWN) {
                             touches.remove(hook.thisObject);
                             PointF point = new PointF(event.getX(), event.getY());
                             ui.toModel.invoke(model, point);
-                            int hit = hit(ui, model, point, (View) ui.controllerView.get(hook.thisObject));
+                            View view = (View) ui.controllerView.get(hook.thisObject);
+                            if (view == null) return;
+                            int hit = hit(ui, model, point, view);
                             if (hit < 0 || Boolean.TRUE.equals(ui.isImage.invoke(model, hit)) || range(ui, model, hit) == null) return;
+                            Index index = indices.get(model);
+                            if (index == null) return;
+                            int word = wordAt(index, hit);
+                            if (word < 0) return;
+                            Object currentData = ui.data.get(model);
+                            if (currentData == null) return;
+                            boolean[] baseline = (boolean[]) ui.mask.invoke(currentData);
+                            if (baseline == null) return;
                             touch = new Touch();
                             touch.hit = hit; touch.x = event.getX(); touch.y = event.getY();
-                            touch.data = new WeakReference<>(ui.data.get(model));
-                            Index index = indices.get(model);
-                            touch.lastWord = wordAt(index, hit);
-                            // Native blank taps, select-all and picture selection can change
-                            // the mask outside this controller. The native mask is the sole
-                            // source of truth; a cached copy resurrects cleared selections.
-                            boolean[] baseline = (boolean[]) ui.mask.invoke(ui.data.get(model));
+                            touch.data = new WeakReference<>(currentData);
+                            touch.lastWord = word;
                             touch.drag = new WordSelectionDrag(baseline, index.ranges, touch.lastWord);
-                            View view = (View) ui.controllerView.get(hook.thisObject);
                             touch.slop = android.view.ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
                             touches.put(hook.thisObject, touch);
                             ((PointF) ui.downPoint.get(hook.thisObject)).set(point);
@@ -127,28 +145,37 @@ final class InPlaceWordSelection {
                                 ui.toModel.invoke(model, point);
                                 int hit = hit(ui, model, point, (View) ui.controllerView.get(hook.thisObject));
                                 Index index = indices.get(model);
-                                int word = wordAt(index, hit);
-                                if (word >= 0) touch.lastWord = word;
-                                setSelection(ui, hook.thisObject, model, index.ranges.get(touch.lastWord),
-                                        touch.drag.update(touch.lastWord), false);
+                                if (index != null && !index.ranges.isEmpty()) {
+                                    int word = wordAt(index, hit);
+                                    if (word >= 0) touch.lastWord = word;
+                                    if (touch.lastWord >= 0 && touch.lastWord < index.ranges.size()) {
+                                        setSelection(ui, hook.thisObject, model, index.ranges.get(touch.lastWord),
+                                                touch.drag.update(touch.lastWord), false);
+                                    }
+                                }
                             }
                         }
                         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                             touches.remove(hook.thisObject);
                             View view = (View) ui.controllerView.get(hook.thisObject);
-                            if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(false);
+                            if (view != null && view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(false);
                             if (touch.data.get() == ui.data.get(model)) {
                                 Index index = indices.get(model);
-                                if (touch.cancelled) {
-                                    if (touch.swiping) setSelection(ui, hook.thisObject, model,
-                                            index.ranges.get(touch.lastWord), touch.drag.baseline, false);
-                                } else setSelection(ui, hook.thisObject, model, index.ranges.get(touch.lastWord),
-                                        touch.drag.update(touch.lastWord), true);
+                                if (index != null && touch.lastWord >= 0 && touch.lastWord < index.ranges.size()) {
+                                    if (touch.cancelled) {
+                                        if (touch.swiping) setSelection(ui, hook.thisObject, model,
+                                                index.ranges.get(touch.lastWord), touch.drag.baseline, false);
+                                    } else {
+                                        setSelection(ui, hook.thisObject, model, index.ranges.get(touch.lastWord),
+                                                touch.drag.update(touch.lastWord), true);
+                                    }
+                                }
                             }
                         }
                     } catch (Throwable error) { ScreenshotButtons.log("word input isolated", error); }
                 }
-            });
+            }));
+            hooks.commit();
             installed = true;
             XposedBridge.log("XiaobuLauncherHook: in-place native word selection installed");
         } catch (Throwable error) {
@@ -179,6 +206,7 @@ final class InPlaceWordSelection {
         int nativeHit = (Integer) ui.hitTest.invoke(model, point, false);
         range(ui, model, 0);
         Index index = indices.get(model);
+        if (index == null) return nativeHit;
         if (wordAt(index, nativeHit) >= 0 || (nativeHit >= 0 && Boolean.TRUE.equals(ui.isImage.invoke(model, nativeHit))))
             return nativeHit;
         float padding = 7f * view.getResources().getDisplayMetrics().density;
@@ -197,6 +225,7 @@ final class InPlaceWordSelection {
     private static void setSelection(Contract ui, Object controller, Object model, int[] range,
                                      boolean[] next, boolean finish) throws Exception {
         Index index = indices.get(model);
+        if (index == null) return;
         apply(ui, model, next);
         index.ownedSelection = true;
 
@@ -260,43 +289,43 @@ final class InPlaceWordSelection {
             List<int[]> ranges = new ArrayList<>();
             List<Token> tokens = new ArrayList<>();
             List<?> lines = (List<?>) ui.lines.invoke(data);
-            BreakIterator iterator = BreakIterator.getWordInstance(Locale.SIMPLIFIED_CHINESE);
-
-            for (Object line : lines) {
-
-                if (Boolean.TRUE.equals(ui.imageLine.invoke(line))) continue;
-                List<?> points = (List<?>) ui.points.invoke(line);
-                StringBuilder text = new StringBuilder();
-                List<Integer> mapping = new ArrayList<>();
-                Map<Integer, RectF> boxes = new java.util.HashMap<>();
-                for (Object point : points) {
-                    if (Boolean.TRUE.equals(ui.imagePoint.invoke(point))) continue;
-                    String value = (String) ui.pointText.invoke(point);
-                    int nativeIndex = (Integer) ui.pointIndex.invoke(point);
-                    if (value == null || value.contains("==START==") || value.contains("==END==")) continue;
-                    text.append(value);
-                    boxes.put(nativeIndex, new RectF(((Number) ui.minX.invoke(point)).floatValue(),
-                            ((Number) ui.minY.invoke(point)).floatValue(), ((Number) ui.maxX.invoke(point)).floatValue(),
-                            ((Number) ui.maxY.invoke(point)).floatValue()));
-                    // OCR positions count native character objects, not UTF-16 code units.
-                    for (int i = 0; i < value.length(); i++) mapping.add(nativeIndex);
-                }
-                iterator.setText(text.toString());
-                int start = iterator.first();
-                for (int end = iterator.next(); end != BreakIterator.DONE; start = end, end = iterator.next()) {
-                    if (end <= start || text.substring(start, end).trim().isEmpty()) continue;
-                    int from = mapping.get(start), to = mapping.get(end - 1);
-                    if (from >= 0 && to >= from) {
-                        ranges.add(new int[]{from, to});
-                        RectF box = new RectF();
-                        for (int i = from; i <= to; i++) { RectF part = boxes.get(i); if (part != null) box.union(part); }
-                        tokens.add(new Token(from, box));
+            if (lines != null) {
+                BreakIterator iterator = BreakIterator.getWordInstance(Locale.SIMPLIFIED_CHINESE);
+                for (Object line : lines) {
+                    if (line == null || Boolean.TRUE.equals(ui.imageLine.invoke(line))) continue;
+                    List<?> points = (List<?>) ui.points.invoke(line);
+                    if (points == null || points.isEmpty()) continue;
+                    StringBuilder text = new StringBuilder();
+                    List<Integer> mapping = new ArrayList<>();
+                    Map<Integer, RectF> boxes = new HashMap<>();
+                    for (Object point : points) {
+                        if (point == null || Boolean.TRUE.equals(ui.imagePoint.invoke(point))) continue;
+                        String value = (String) ui.pointText.invoke(point);
+                        int nativeIndex = (Integer) ui.pointIndex.invoke(point);
+                        if (value == null || value.contains("==START==") || value.contains("==END==")) continue;
+                        text.append(value);
+                        boxes.put(nativeIndex, new RectF(((Number) ui.minX.invoke(point)).floatValue(),
+                                ((Number) ui.minY.invoke(point)).floatValue(), ((Number) ui.maxX.invoke(point)).floatValue(),
+                                ((Number) ui.maxY.invoke(point)).floatValue()));
+                        // OCR positions count native character objects, not UTF-16 code units.
+                        for (int i = 0; i < value.length(); i++) mapping.add(nativeIndex);
+                    }
+                    iterator.setText(text.toString());
+                    int start = iterator.first();
+                    for (int end = iterator.next(); end != BreakIterator.DONE; start = end, end = iterator.next()) {
+                        if (end <= start || text.substring(start, end).trim().isEmpty()) continue;
+                        int from = mapping.get(start), to = mapping.get(end - 1);
+                        if (from >= 0 && to >= from) {
+                            ranges.add(new int[]{from, to});
+                            RectF box = new RectF();
+                            for (int i = from; i <= to; i++) { RectF part = boxes.get(i); if (part != null) box.union(part); }
+                            tokens.add(new Token(from, box));
+                        }
                     }
                 }
             }
             index = new Index(data, ranges, tokens);
             indices.put(model, index);
-
         }
         for (int[] span : index.ranges) if (hit >= span[0] && hit <= span[1]) return span;
         return null;
@@ -332,14 +361,10 @@ final class InPlaceWordSelection {
         final Method pointByIndex;
         final Method lines, points, imageLine, imagePoint, pointText, pointIndex, mask, rebuild, antPath;
         final Method isImage, cursor, selectedText, listeners, selectionChanged, invalidate, hitTest, toModel, updateHandles, limitTools, hideTools;
-        Contract(ClassLoader loader) throws Exception {
-            Class<?> resolvedModel;
-            try { resolvedModel = Class.forName("com.oplus.supertext.core.view.supertext.SuperTextModel", false, loader); }
-            catch (ClassNotFoundException renamed) {
-                resolvedModel = Class.forName("com.oplus.supertext.core.view.supertext.b", false, loader);
-            }
-            model = resolvedModel;
-            modern = model.getName().equals("com.oplus.supertext.core.view.supertext.b");
+        Contract(ClassLoader loader, boolean modern) throws Exception {
+            this.modern = modern;
+            model = Class.forName(modern ? "com.oplus.supertext.core.view.supertext.b"
+                    : "com.oplus.supertext.core.view.supertext.SuperTextModel", false, loader);
             cursorStart = modern ? field(model, "i") : null;
             cursorEnd = modern ? field(model, "j") : null;
             controller = Class.forName(modern ? "ob5" : "com.oplus.supertext.core.view.supertext.c0", false, loader);

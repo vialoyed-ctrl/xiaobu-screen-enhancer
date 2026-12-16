@@ -1,42 +1,42 @@
 package dev.codex.xiaobu;
 
 import android.app.AndroidAppHelper;
-import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Looper;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.List;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 import org.json.JSONArray;
 
 /** Avoids repeating a network preflight that recently returned no live-image rule. */
 final class RecognitionRuleCacheHook {
     private static final long TTL_MS = 60000L;
     private static final int CAPACITY = 64;
+    private static volatile Persistence activePersistence;
 
     static void install(ClassLoader loader) {
+        install(loader, HostLayout.isModern(loader));
+    }
+
+    static void install(ClassLoader loader, final boolean modern) {
         try (HookTransaction hooks = new HookTransaction()) {
-            Class<?> source;
-            boolean renamed;
-            try {
-                source = Class.forName("com.coloros.colordirectservice.repository.scenerule.QueryRuleExtDataSource", false, loader);
-                renamed = false;
-            } catch (ClassNotFoundException oldNameMissing) {
-                source = Class.forName("com.coloros.colordirectservice.repository.scenerule.c", false, loader);
-                renamed = true;
-            }
-            final boolean modern = renamed;
+            Class<?> source = Class.forName(modern
+                    ? "com.coloros.colordirectservice.repository.scenerule.c"
+                    : "com.coloros.colordirectservice.repository.scenerule.QueryRuleExtDataSource",
+                    false, loader);
             Class<?> continuation = Class.forName("kotlin.coroutines.Continuation", false, loader);
-            Class<?> response = Class.forName("com.coloros.commons.repository.net.ResponseBean", false, loader);
+            final Class<?> response = Class.forName("com.coloros.commons.repository.net.ResponseBean", false, loader);
             Class<?> unit = Class.forName("kotlin.Unit", false, loader);
             final Method ensure = source.getDeclaredMethod(modern ? "a" : "d", String.class, String.class,
                     modern ? Class.forName("kotlin.coroutines.jvm.internal.ContinuationImpl", false, loader) : continuation);
@@ -47,7 +47,7 @@ final class RecognitionRuleCacheHook {
             final Method body;
             final Method successful;
             if (modern) {
-                // 17.7.8 inlined response handling into the Retrofit callback.
+                // 17.7.8/17.7.10 inlined response handling into the Retrofit callback.
                 Class<?> callback = Class.forName("r00", false, loader);
                 Class<?> httpResponse = Class.forName("retrofit2.Response", false, loader);
                 onResponse = callback.getDeclaredMethod("onResponse",
@@ -90,7 +90,7 @@ final class RecognitionRuleCacheHook {
             if (completed == null) throw new IllegalStateException("Missing Kotlin Unit singleton");
             final RuleMissCache misses = new RuleMissCache(TTL_MS, CAPACITY);
             final Persistence persistence = new Persistence(misses);
-            final boolean diagnostic = diagnosticEnabled();
+            final boolean diagnostic = RecognitionTimingHook.isEnabled();
             hooks.add(XposedBridge.hookMethod(onResponse, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam hook) {
                     if (hook.hasThrowable()) return;
@@ -133,6 +133,7 @@ final class RecognitionRuleCacheHook {
                     // Resumed suspend calls carry null arguments and must finish their
                     // native latch/semaphore cleanup. Only initial calls can hit this cache.
                     if (!(hook.args[0] instanceof String) || !(hook.args[1] instanceof String)) return;
+                    persistence.awaitInitialLoad();
                     if (misses.contains((String) hook.args[0], (String) hook.args[1],
                             System.currentTimeMillis())) {
                         // d() only ensures remote rules. Its caller still reads all local
@@ -142,13 +143,8 @@ final class RecognitionRuleCacheHook {
                     }
                 }
             }));
-            hooks.add(XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class,
-                    new XC_MethodHook() {
-                        @Override protected void afterHookedMethod(MethodHookParam hook) {
-                            if (!hook.hasThrowable()) persistence.initialize((Context) hook.args[0]);
-                        }
-                    }));
             hooks.commit();
+            activePersistence = persistence;
             persistence.initialize(AndroidAppHelper.currentApplication());
             XposedBridge.log("XiaobuLauncherHook: recent missing live-image rules cached for 60s (max 64)");
         } catch (Throwable unavailable) {
@@ -156,12 +152,9 @@ final class RecognitionRuleCacheHook {
         }
     }
 
-    private static boolean diagnosticEnabled() {
-        try {
-            return Boolean.TRUE.equals(Class.forName("android.os.SystemProperties")
-                    .getDeclaredMethod("getBoolean", String.class, boolean.class)
-                    .invoke(null, "debug.xiaobu.perf", false));
-        } catch (Throwable ignored) { return false; }
+    static void onApplicationAttached(Context context) {
+        Persistence persistence = activePersistence;
+        if (persistence != null) persistence.initialize(context);
     }
 
     /** All preference reads, serialization and package-manager calls run off the UI thread. */
@@ -172,11 +165,22 @@ final class RecognitionRuleCacheHook {
             thread.setDaemon(true);
             return thread;
         });
+        private final CountDownLatch loaded = new CountDownLatch(1);
+        private final AtomicBoolean saveQueued = new AtomicBoolean();
         private boolean started;
-        private SharedPreferences preferences;
+        private volatile SharedPreferences preferences;
         private long hostVersion;
 
         Persistence(RuleMissCache misses) { this.misses = misses; }
+
+        void awaitInitialLoad() {
+            if (loaded.getCount() == 0 || Looper.myLooper() == Looper.getMainLooper()) return;
+            try {
+                loaded.await(25L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
 
         synchronized void initialize(final Context context) {
             if (started || context == null) return;
@@ -185,16 +189,18 @@ final class RecognitionRuleCacheHook {
             worker.execute(() -> {
                 try {
                     if (!"com.coloros.colordirectservice".equals(context.getPackageName())) return;
+                    SharedPreferences saved = context.getSharedPreferences("xiaobu_rule_misses_v1", Context.MODE_PRIVATE);
                     hostVersion = context.getPackageManager().getPackageInfo(context.getPackageName(), 0)
                             .getLongVersionCode();
-                    SharedPreferences saved = context.getSharedPreferences("xiaobu_rule_misses_v1", Context.MODE_PRIVATE);
-                    if (saved.getLong("host_version", -1L) == hostVersion && saved.getInt("schema", 0) == 1) {
+                    int rawCount = 0;
+                    if (saved.getInt("schema", 0) == 1 && saved.getLong("host_version", -1L) == hostVersion) {
                         String encoded = saved.getString("entries", "[]");
                         if (encoded != null && encoded.length() <= 32768) {
                             JSONArray rows = new JSONArray(encoded);
                             if (rows.length() <= CAPACITY) {
-                                ArrayList<RuleMissCache.Entry> entries = new ArrayList<RuleMissCache.Entry>();
-                                for (int i = 0; i < rows.length(); i++) {
+                                rawCount = rows.length();
+                                ArrayList<RuleMissCache.Entry> entries = new ArrayList<RuleMissCache.Entry>(rawCount);
+                                for (int i = 0; i < rawCount; i++) {
                                     JSONArray row = rows.getJSONArray(i);
                                     if (row.length() != 3) throw new IllegalArgumentException("Unknown cache record");
                                     entries.add(new RuleMissCache.Entry(row.getString(0), row.getString(1), row.getLong(2)));
@@ -204,23 +210,36 @@ final class RecognitionRuleCacheHook {
                         }
                     }
                     preferences = saved;
-                    save();
+                    long nowMs = System.currentTimeMillis();
+                    if (misses.revision() != initialRevision || rawCount > misses.size(nowMs)) {
+                        save();
+                    }
                 } catch (Throwable ignored) {
                     // Locked storage, corrupt data or an unavailable Context retain memory-only behavior.
+                } finally {
+                    loaded.countDown();
                 }
             });
         }
 
-        void changed() { worker.execute(this::save); }
+        void changed() {
+            if (saveQueued.compareAndSet(false, true)) {
+                worker.execute(() -> {
+                    saveQueued.set(false);
+                    save();
+                });
+            }
+        }
 
         private void save() {
-            if (preferences == null) return;
+            SharedPreferences target = preferences;
+            if (target == null) return;
             try {
                 JSONArray rows = new JSONArray();
                 for (RuleMissCache.Entry entry : misses.snapshot(System.currentTimeMillis())) {
                     rows.put(new JSONArray().put(entry.packageName).put(entry.activityName).put(entry.recordedMs));
                 }
-                preferences.edit().putLong("host_version", hostVersion).putInt("schema", 1)
+                target.edit().putLong("host_version", hostVersion).putInt("schema", 1)
                         .putString("entries", rows.toString()).apply();
             } catch (Throwable ignored) { }
         }

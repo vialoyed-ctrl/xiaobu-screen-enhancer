@@ -28,6 +28,15 @@ public final class GestureConfig {
         return preferences(context).getBoolean("navigationTap", true);
     }
 
+    public static boolean scanOriginals(Context context) {
+        return preferences(context).getBoolean("scanOriginals", false);
+    }
+
+    static void setScanOriginals(Context context, boolean value) {
+        preferences(context).edit().putBoolean("scanOriginals", value).apply();
+        notifyChanged(context);
+    }
+
     static void setNavigationTap(Context context, boolean value) {
         preferences(context).edit().putBoolean("navigationTap", value).apply();
         notifyChanged(context);

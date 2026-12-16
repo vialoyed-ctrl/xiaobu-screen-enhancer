@@ -9,10 +9,11 @@ import de.robv.android.xposed.XposedBridge;
 /** 17.7.8 native scan speed, scoped by the engine owned by CollectAnimator's singleton. */
 final class ModernScanSpeed {
     static void install(ClassLoader loader) {
-        try {
-            Class.forName("com.oplus.infocollection.floating.CollectAnimator", false, loader);
-            return; // StartupAnimationHook retains the original 17.5.14 implementation.
-        } catch (ClassNotFoundException renamed) { }
+        install(loader, HostLayout.isModern(loader));
+    }
+
+    static void install(ClassLoader loader, boolean modern) {
+        if (!modern) return; // StartupAnimationHook retains the original 17.5.14 implementation.
         try {
             Class<?> collect = Class.forName("bk0", false, loader);
             Class<?> engine = Class.forName("com.oplus.vfxsdk.naive.COEEngine", false, loader);
@@ -38,15 +39,15 @@ final class ModernScanSpeed {
                         if (owner == null || ownedEngine.get(owner) != hook.thisObject) return;
                         Object animation = getAnimator.invoke(hook.thisObject, name);
                         // Native d0.run() uses 0.6 for SelectStart. Start/Loop use 1.0.
-                        // Set absolute values on each play, including yj0's async Loop,
-                        // so repeated scans never multiply an already accelerated speed.
-                        if (animation != null) setSpeed.invoke(animation, "SelectStart".equals(name) ? 1.2f : 2.0f);
+                        // Set absolute values on each play (4x native: 2.4f / 4.0f), including
+                        // yj0's async Loop, so repeated scans never multiply an accelerated speed.
+                        if (animation != null) setSpeed.invoke(animation, "SelectStart".equals(name) ? 2.4f : 4.0f);
                     } catch (Throwable unavailable) {
                         XposedBridge.log("XiaobuLauncherHook: native 17.7.8 scan speed retained: " + unavailable);
                     }
                 }
             });
-            XposedBridge.log("XiaobuLauncherHook: 17.7.8 owned native scan playback accelerated 2x");
+            XposedBridge.log("XiaobuLauncherHook: owned native scan playback 2x faster than v2.2.5 (4x native)");
         } catch (Throwable unavailable) {
             XposedBridge.log("XiaobuLauncherHook: native 17.7.8 scan speed retained: " + unavailable);
         }
